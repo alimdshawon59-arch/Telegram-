@@ -1,0 +1,2 @@
+python-telegram-bot[job-queue]==21.6
+pymongo[srv]==4.8.0

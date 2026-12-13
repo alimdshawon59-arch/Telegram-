@@ -14,20 +14,19 @@ from telegram.ext import (
     ApplicationBuilder,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
     filters,
 )
 
 TOKEN = os.environ.get("BOT_TOKEN")
 MONGO_URI = os.environ.get("MONGO_URI")
 
-# শুধু এই আইডি থেকে রিপোর্ট কমান্ড কাজ করবে
 ADMIN_ID = 8998358639
 
-KEEP_DAYS = 2          # লিংক কত দিন মনে রাখবে (ডুপ্লিকেট ধরার জন্য)
-LOG_KEEP_DAYS = 2      # রিপোর্টের হিসাব কত দিন রাখবে (আজ আর গতকাল)
-WAIT_SECONDS = 5       # একসাথে অনেক ডুপ্লিকেট হলে এত সেকেন্ড অপেক্ষা করে একটাই ওয়ার্নিং দেবে
+KEEP_DAYS = 2
+LOG_KEEP_DAYS = 2
+WAIT_SECONDS = 5
 
-# বাংলাদেশ সময় (UTC+6), দিন গণনার জন্য
 BD_TZ = timezone(timedelta(hours=6))
 
 URL_RE = re.compile(r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+)", re.IGNORECASE)
@@ -36,7 +35,6 @@ URL_RE = re.compile(r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+)", re.IGNORECASE)
 mongo = MongoClient(MONGO_URI)
 db = mongo["linkbot"]
 
-# ডুপ্লিকেট ধরার জন্য লিংক তালিকা
 links_col = db["links"]
 links_col.create_index(
     [("created_at", ASCENDING)],
@@ -47,13 +45,23 @@ links_col.create_index(
     unique=True,
 )
 
-# রিপোর্টের জন্য হিসাব: প্রতিটা নতুন লিংক ও প্রতিটা ডুপ্লিকেট
 log_col = db["link_log"]
 log_col.create_index(
     [("created_at", ASCENDING)],
     expireAfterSeconds=LOG_KEEP_DAYS * 24 * 60 * 60,
 )
 log_col.create_index([("chat_id", ASCENDING), ("created_at", ASCENDING)])
+
+# রিয়াকশনের হিসাব: একজন ইউজার একটা পোস্টে একটা রেকর্ড
+reaction_col = db["reaction_log"]
+reaction_col.create_index(
+    [("created_at", ASCENDING)],
+    expireAfterSeconds=LOG_KEEP_DAYS * 24 * 60 * 60,
+)
+reaction_col.create_index(
+    [("chat_id", ASCENDING), ("message_id", ASCENDING), ("user_id", ASCENDING)],
+    unique=True,
+)
 
 
 # ---------- লিংক পরিষ্কার করা ----------
@@ -119,14 +127,17 @@ def display_name(user) -> str:
     return user.full_name or str(user.id)
 
 
-def build_report(chat_id: int, day_offset: int, title: str) -> str:
+def day_range(day_offset: int):
     now_bd = datetime.now(BD_TZ)
     start_bd = (now_bd - timedelta(days=day_offset)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     end_bd = start_bd + timedelta(days=1)
-    start_utc = start_bd.astimezone(timezone.utc)
-    end_utc = end_bd.astimezone(timezone.utc)
+    return start_bd.astimezone(timezone.utc), end_bd.astimezone(timezone.utc)
+
+
+def build_report(chat_id: int, day_offset: int, title: str) -> str:
+    start_utc, end_utc = day_range(day_offset)
 
     pipeline = [
         {
@@ -135,6 +146,7 @@ def build_report(chat_id: int, day_offset: int, title: str) -> str:
                 "created_at": {"$gte": start_utc, "$lt": end_utc},
             }
         },
+        {"$sort": {"created_at": 1}},
         {
             "$group": {
                 "_id": "$user_id",
@@ -148,9 +160,9 @@ def build_report(chat_id: int, day_offset: int, title: str) -> str:
     rows = list(log_col.aggregate(pipeline))
 
     if not rows:
-        return f"📊 {title}\n\nএই সময়ে কেউ কোনো লিংক দেয়নি।"
+        return f"📊 {title}\n\n🔗 লিংকের হিসাব\nএই সময়ে কেউ কোনো লিংক দেয়নি।"
 
-    lines = [f"📊 {title}", ""]
+    lines = [f"📊 {title}", "", "🔗 লিংকের হিসাব"]
     total_all = 0
     dups_all = 0
     for i, r in enumerate(rows, start=1):
@@ -166,8 +178,49 @@ def build_report(chat_id: int, day_offset: int, title: str) -> str:
     return "\n".join(lines)
 
 
+def build_reaction_report(chat_id: int, day_offset: int, title: str) -> str:
+    start_utc, end_utc = day_range(day_offset)
+
+    pipeline = [
+        {
+            "$match": {
+                "chat_id": chat_id,
+                "created_at": {"$gte": start_utc, "$lt": end_utc},
+            }
+        },
+        {"$sort": {"created_at": 1}},
+        {
+            "$group": {
+                "_id": "$user_id",
+                "name": {"$last": "$name"},
+                "posts": {"$sum": 1},
+                "reactions": {"$sum": "$count"},
+            }
+        },
+        {"$sort": {"reactions": -1}},
+    ]
+    rows = list(reaction_col.aggregate(pipeline))
+
+    if not rows:
+        return f"❤️ {title} - রিয়াকশনের হিসাব\n\nএই সময়ে কেউ কোনো রিয়াকশন দেয়নি।"
+
+    lines = [f"❤️ {title} - রিয়াকশনের হিসাব", ""]
+    posts_all = 0
+    react_all = 0
+    for i, r in enumerate(rows, start=1):
+        posts_all += r["posts"]
+        react_all += r["reactions"]
+        lines.append(
+            f"{i}. {r['name']} — রিয়াকশন: {r['reactions']}, পোস্ট: {r['posts']}"
+        )
+    lines.append("")
+    lines.append(
+        f"মোট {len(rows)} জন, মোট রিয়াকশন {react_all}টি, মোট পোস্ট {posts_all}টি।"
+    )
+    return "\n".join(lines)
+
+
 async def send_long(message, text: str):
-    # টেলিগ্রামে একটা মেসেজে ৪০০০ অক্ষরের বেশি যায় না, তাই ভাগ করে পাঠানো
     while text:
         chunk = text[:3900]
         if len(text) > 3900:
@@ -188,7 +241,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (message.text or "").strip()
 
-    # রিপোর্ট কমান্ড: শুধু আপনার ব্যক্তিগত চ্যাটে, শুধু অ্যাডমিন (আপনার আইডি) পারবে
     if chat.type == "private":
         if user.id != ADMIN_ID:
             return
@@ -199,17 +251,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("এখনো গ্রুপে কোনো লিংক আসেনি, তাই হিসাব নেই।")
             return
         group_id = group_doc["chat_id"]
-        if text == "আজকের রিপোর্ট":
-            report = build_report(group_id, 0, "আজকের রিপোর্ট")
-        else:
-            report = build_report(group_id, 1, "গতকালের রিপোর্ট")
-        await send_long(message, report)
+        offset = 0 if text == "আজকের রিপোর্ট" else 1
+        # প্রথমে লিংকের হিসাব, তারপর রিয়াকশনের হিসাব
+        await send_long(message, build_report(group_id, offset, text))
+        await send_long(message, build_reaction_report(group_id, offset, text))
         return
 
     if chat.type not in ("group", "supergroup"):
         return
 
-    # গ্রুপের আইডি মনে রাখা, যাতে ব্যক্তিগত চ্যাটে রিপোর্ট দেওয়া যায়
     db["settings"].update_one(
         {"_id": "group"},
         {"$set": {"chat_id": chat.id}},
@@ -281,6 +331,46 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ---------- রিয়াকশন হ্যান্ডলার ----------
+async def handle_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    r = update.message_reaction
+    if not r or not r.user or r.user.is_bot:
+        return
+    chat = r.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+
+    db["settings"].update_one(
+        {"_id": "group"},
+        {"$set": {"chat_id": chat.id}},
+        upsert=True,
+    )
+
+    key = {
+        "chat_id": chat.id,
+        "message_id": r.message_id,
+        "user_id": r.user.id,
+    }
+    count = len(r.new_reaction)
+
+    # রিয়াকশন তুলে নিলে হিসাব থেকেও বাদ
+    if count == 0:
+        reaction_col.delete_one(key)
+        return
+
+    reaction_col.update_one(
+        key,
+        {
+            "$set": {
+                "name": display_name(r.user),
+                "count": count,
+                "created_at": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
+    )
+
+
 # ---------- ঘুম ঠেকানোর ওয়েব সার্ভার ----------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -318,8 +408,10 @@ def main():
             handle_message,
         )
     )
+    app.add_handler(MessageReactionHandler(handle_reaction))
     print("বট চালু হয়েছে...")
-    app.run_polling()
+    # message_reaction আপডেট পেতে এটা না দিলে রিয়াকশন আসবে না
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

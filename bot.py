@@ -186,20 +186,35 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not message or not chat or not user or user.is_bot:
         return
+    text = (message.text or "").strip()
+
+    # রিপোর্ট কমান্ড: শুধু আপনার ব্যক্তিগত চ্যাটে, শুধু অ্যাডমিন (আপনার আইডি) পারবে
+    if chat.type == "private":
+        if user.id != ADMIN_ID:
+            return
+        if text not in ("আজকের রিপোর্ট", "গতকালের রিপোর্ট"):
+            return
+        group_doc = db["settings"].find_one({"_id": "group"})
+        if not group_doc:
+            await message.reply_text("এখনো গ্রুপে কোনো লিংক আসেনি, তাই হিসাব নেই।")
+            return
+        group_id = group_doc["chat_id"]
+        if text == "আজকের রিপোর্ট":
+            report = build_report(group_id, 0, "আজকের রিপোর্ট")
+        else:
+            report = build_report(group_id, 1, "গতকালের রিপোর্ট")
+        await send_long(message, report)
+        return
+
     if chat.type not in ("group", "supergroup"):
         return
 
-    # রিপোর্ট কমান্ড: শুধু অ্যাডমিন (আপনার আইডি) পারবে
-    text = (message.text or "").strip()
-    if text in ("আজকের রিপোর্ট", "গতকালের রিপোর্ট"):
-        if user.id != ADMIN_ID:
-            return
-        if text == "আজকের রিপোর্ট":
-            report = build_report(chat.id, 0, "আজকের রিপোর্ট")
-        else:
-            report = build_report(chat.id, 1, "গতকালের রিপোর্ট")
-        await send_long(message, report)
-        return
+    # গ্রুপের আইডি মনে রাখা, যাতে ব্যক্তিগত চ্যাটে রিপোর্ট দেওয়া যায়
+    db["settings"].update_one(
+        {"_id": "group"},
+        {"$set": {"chat_id": chat.id}},
+        upsert=True,
+    )
 
     links = extract_links(message)
     if not links:

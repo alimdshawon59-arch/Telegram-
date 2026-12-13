@@ -2,7 +2,7 @@ import os
 import re
 import html
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,14 +20,24 @@ from telegram.ext import (
 TOKEN = os.environ.get("BOT_TOKEN")
 MONGO_URI = os.environ.get("MONGO_URI")
 
-KEEP_DAYS = 2          # লিংক কত দিন মনে রাখবে
-WAIT_SECONDS = 5       # একসাথে অনেক লিংক দিলে এত সেকেন্ড অপেক্ষা করে একটাই ওয়ার্নিং দেবে
+# শুধু এই আইডি থেকে রিপোর্ট কমান্ড কাজ করবে
+ADMIN_ID = 8998358639
+
+KEEP_DAYS = 2          # লিংক কত দিন মনে রাখবে (ডুপ্লিকেট ধরার জন্য)
+LOG_KEEP_DAYS = 2      # রিপোর্টের হিসাব কত দিন রাখবে (আজ আর গতকাল)
+WAIT_SECONDS = 5       # একসাথে অনেক ডুপ্লিকেট হলে এত সেকেন্ড অপেক্ষা করে একটাই ওয়ার্নিং দেবে
+
+# বাংলাদেশ সময় (UTC+6), দিন গণনার জন্য
+BD_TZ = timezone(timedelta(hours=6))
 
 URL_RE = re.compile(r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+)", re.IGNORECASE)
 
 # ---------- ডাটাবেস ----------
 mongo = MongoClient(MONGO_URI)
-links_col = mongo["linkbot"]["links"]
+db = mongo["linkbot"]
+
+# ডুপ্লিকেট ধরার জন্য লিংক তালিকা
+links_col = db["links"]
 links_col.create_index(
     [("created_at", ASCENDING)],
     expireAfterSeconds=KEEP_DAYS * 24 * 60 * 60,
@@ -36,6 +46,14 @@ links_col.create_index(
     [("chat_id", ASCENDING), ("key", ASCENDING)],
     unique=True,
 )
+
+# রিপোর্টের জন্য হিসাব: প্রতিটা নতুন লিংক ও প্রতিটা ডুপ্লিকেট
+log_col = db["link_log"]
+log_col.create_index(
+    [("created_at", ASCENDING)],
+    expireAfterSeconds=LOG_KEEP_DAYS * 24 * 60 * 60,
+)
+log_col.create_index([("chat_id", ASCENDING), ("created_at", ASCENDING)])
 
 
 # ---------- লিংক পরিষ্কার করা ----------
@@ -74,7 +92,6 @@ async def send_warning(context: ContextTypes.DEFAULT_TYPE):
     user_id = data["user_id"]
     pending_key = f"pending_{chat_id}_{user_id}"
 
-    # চূড়ান্ত গণনা নিয়ে পেন্ডিং মুছে ফেলা
     context.bot_data.pop(pending_key, None)
     count = data["count"]
 
@@ -95,6 +112,72 @@ async def send_warning(context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ---------- রিপোর্ট ----------
+def display_name(user) -> str:
+    if user.username:
+        return f"@{user.username}"
+    return user.full_name or str(user.id)
+
+
+def build_report(chat_id: int, day_offset: int, title: str) -> str:
+    now_bd = datetime.now(BD_TZ)
+    start_bd = (now_bd - timedelta(days=day_offset)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    end_bd = start_bd + timedelta(days=1)
+    start_utc = start_bd.astimezone(timezone.utc)
+    end_utc = end_bd.astimezone(timezone.utc)
+
+    pipeline = [
+        {
+            "$match": {
+                "chat_id": chat_id,
+                "created_at": {"$gte": start_utc, "$lt": end_utc},
+            }
+        },
+        {
+            "$group": {
+                "_id": "$user_id",
+                "name": {"$last": "$name"},
+                "total": {"$sum": 1},
+                "dups": {"$sum": {"$cond": ["$is_dup", 1, 0]}},
+            }
+        },
+        {"$sort": {"total": -1}},
+    ]
+    rows = list(log_col.aggregate(pipeline))
+
+    if not rows:
+        return f"📊 {title}\n\nএই সময়ে কেউ কোনো লিংক দেয়নি।"
+
+    lines = [f"📊 {title}", ""]
+    total_all = 0
+    dups_all = 0
+    for i, r in enumerate(rows, start=1):
+        total_all += r["total"]
+        dups_all += r["dups"]
+        lines.append(
+            f"{i}. {r['name']} — লিংক: {r['total']}, ডুপ্লিকেট: {r['dups']}"
+        )
+    lines.append("")
+    lines.append(
+        f"মোট {len(rows)} জন, মোট লিংক {total_all}টি, মোট ডুপ্লিকেট {dups_all}টি।"
+    )
+    return "\n".join(lines)
+
+
+async def send_long(message, text: str):
+    # টেলিগ্রামে একটা মেসেজে ৪০০০ অক্ষরের বেশি যায় না, তাই ভাগ করে পাঠানো
+    while text:
+        chunk = text[:3900]
+        if len(text) > 3900:
+            cut = chunk.rfind("\n")
+            if cut > 0:
+                chunk = chunk[:cut]
+        await message.reply_text(chunk)
+        text = text[len(chunk):].lstrip("\n")
+
+
 # ---------- মেসেজ হ্যান্ডলার ----------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
@@ -106,12 +189,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type not in ("group", "supergroup"):
         return
 
+    # রিপোর্ট কমান্ড: শুধু অ্যাডমিন (আপনার আইডি) পারবে
+    text = (message.text or "").strip()
+    if text in ("আজকের রিপোর্ট", "গতকালের রিপোর্ট"):
+        if user.id != ADMIN_ID:
+            return
+        if text == "আজকের রিপোর্ট":
+            report = build_report(chat.id, 0, "আজকের রিপোর্ট")
+        else:
+            report = build_report(chat.id, 1, "গতকালের রিপোর্ট")
+        await send_long(message, report)
+        return
+
     links = extract_links(message)
     if not links:
         return
 
+    now = datetime.now(timezone.utc)
+    name = display_name(user)
     duplicates = 0
+    log_rows = []
+
     for key in links:
+        is_dup = False
         try:
             links_col.insert_one(
                 {
@@ -119,11 +219,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "key": key,
                     "user_id": user.id,
                     "message_id": message.message_id,
-                    "created_at": datetime.now(timezone.utc),
+                    "created_at": now,
                 }
             )
         except DuplicateKeyError:
+            is_dup = True
             duplicates += 1
+
+        log_rows.append(
+            {
+                "chat_id": chat.id,
+                "user_id": user.id,
+                "name": name,
+                "key": key,
+                "is_dup": is_dup,
+                "created_at": now,
+            }
+        )
+
+    if log_rows:
+        log_col.insert_many(log_rows)
 
     if duplicates == 0:
         return
@@ -131,7 +246,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pending_key = f"pending_{chat.id}_{user.id}"
     pending = context.bot_data.get(pending_key)
 
-    # আগের অপেক্ষমাণ গণনা থাকলে যোগ করে টাইমার নতুন করে ধরা
     if pending:
         duplicates += pending["count"]
         for job in context.job_queue.get_jobs_by_name(pending_key):

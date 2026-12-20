@@ -52,7 +52,6 @@ log_col.create_index(
 )
 log_col.create_index([("chat_id", ASCENDING), ("created_at", ASCENDING)])
 
-# রিয়াকশনের হিসাব: একজন ইউজার একটা পোস্টে একটা রেকর্ড
 reaction_col = db["reaction_log"]
 reaction_col.create_index(
     [("created_at", ASCENDING)],
@@ -140,12 +139,7 @@ def build_report(chat_id: int, day_offset: int, title: str) -> str:
     start_utc, end_utc = day_range(day_offset)
 
     pipeline = [
-        {
-            "$match": {
-                "chat_id": chat_id,
-                "created_at": {"$gte": start_utc, "$lt": end_utc},
-            }
-        },
+        {"$match": {"chat_id": chat_id, "created_at": {"$gte": start_utc, "$lt": end_utc}}},
         {"$sort": {"created_at": 1}},
         {
             "$group": {
@@ -168,13 +162,9 @@ def build_report(chat_id: int, day_offset: int, title: str) -> str:
     for i, r in enumerate(rows, start=1):
         total_all += r["total"]
         dups_all += r["dups"]
-        lines.append(
-            f"{i}. {r['name']} — লিংক: {r['total']}, ডুপ্লিকেট: {r['dups']}"
-        )
+        lines.append(f"{i}. {r['name']} — লিংক: {r['total']}, ডুপ্লিকেট: {r['dups']}")
     lines.append("")
-    lines.append(
-        f"মোট {len(rows)} জন, মোট লিংক {total_all}টি, মোট ডুপ্লিকেট {dups_all}টি।"
-    )
+    lines.append(f"মোট {len(rows)} জন, মোট লিংক {total_all}টি, মোট ডুপ্লিকেট {dups_all}টি।")
     return "\n".join(lines)
 
 
@@ -182,12 +172,7 @@ def build_reaction_report(chat_id: int, day_offset: int, title: str) -> str:
     start_utc, end_utc = day_range(day_offset)
 
     pipeline = [
-        {
-            "$match": {
-                "chat_id": chat_id,
-                "created_at": {"$gte": start_utc, "$lt": end_utc},
-            }
-        },
+        {"$match": {"chat_id": chat_id, "created_at": {"$gte": start_utc, "$lt": end_utc}}},
         {"$sort": {"created_at": 1}},
         {
             "$group": {
@@ -210,13 +195,9 @@ def build_reaction_report(chat_id: int, day_offset: int, title: str) -> str:
     for i, r in enumerate(rows, start=1):
         posts_all += r["posts"]
         react_all += r["reactions"]
-        lines.append(
-            f"{i}. {r['name']} — রিয়াকশন: {r['reactions']}, পোস্ট: {r['posts']}"
-        )
+        lines.append(f"{i}. {r['name']} — রিয়াকশন: {r['reactions']}, পোস্ট: {r['posts']}")
     lines.append("")
-    lines.append(
-        f"মোট {len(rows)} জন, মোট রিয়াকশন {react_all}টি, মোট পোস্ট {posts_all}টি।"
-    )
+    lines.append(f"মোট {len(rows)} জন, মোট রিয়াকশন {react_all}টি, মোট পোস্ট {posts_all}টি।")
     return "\n".join(lines)
 
 
@@ -233,6 +214,10 @@ async def send_long(message, text: str):
 
 # ---------- মেসেজ হ্যান্ডলার ----------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # বদল ১: এডিট করা মেসেজ পুরোপুরি বাদ
+    if update.edited_message or update.edited_channel_post:
+        return
+
     message = update.effective_message
     chat = update.effective_chat
     user = update.effective_user
@@ -252,7 +237,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         group_id = group_doc["chat_id"]
         offset = 0 if text == "আজকের রিপোর্ট" else 1
-        # প্রথমে লিংকের হিসাব, তারপর রিয়াকশনের হিসাব
         await send_long(message, build_report(group_id, offset, text))
         await send_long(message, build_reaction_report(group_id, offset, text))
         return
@@ -288,6 +272,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 }
             )
         except DuplicateKeyError:
+            # বদল ২: একই মেসেজের লিংক হলে ডুপ্লিকেট না
+            old = links_col.find_one({"chat_id": chat.id, "key": key})
+            if old and old.get("message_id") == message.message_id:
+                continue
             is_dup = True
             duplicates += 1
 
@@ -353,7 +341,6 @@ async def handle_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     count = len(r.new_reaction)
 
-    # রিয়াকশন তুলে নিলে হিসাব থেকেও বাদ
     if count == 0:
         reaction_col.delete_one(key)
         return
@@ -404,13 +391,14 @@ def main():
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(
         MessageHandler(
-            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+            (filters.TEXT | filters.CAPTION)
+            & ~filters.COMMAND
+            & filters.UpdateType.MESSAGE,
             handle_message,
         )
     )
     app.add_handler(MessageReactionHandler(handle_reaction))
     print("বট চালু হয়েছে...")
-    # message_reaction আপডেট পেতে এটা না দিলে রিয়াকশন আসবে না
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
